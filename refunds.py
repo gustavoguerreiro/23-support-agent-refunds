@@ -5,6 +5,7 @@ the shop's order data, and `execute` is the agent's only way to the payment prov
 Every doubt is a refusal: a missed refund waits for a person, a wrong one can't be undone.
 """
 
+import logging
 import re
 import threading
 from dataclasses import dataclass
@@ -12,6 +13,8 @@ from datetime import datetime
 from decimal import Decimal
 
 import payments
+
+log = logging.getLogger("support.refunds")
 
 LIMIT_CENTS = 5_000
 CURRENCY = "EUR"
@@ -22,35 +25,38 @@ attempted = set()
 _lock = threading.Lock()
 
 _MENTION = re.compile(r"\b(refund\w*|money back|reimburs\w*)", re.IGNORECASE)
-# An explicit request, at the start of a sentence or of a clause within it
-_REQUEST = re.compile(
-    r"(?:^|(?<=[,:;] )|(?<=\band )|(?<=\bso ))"
-    r"(?:(?:hi|hello|hey|also|therefore) )?"
-    r"(?:"
-    r"(?:please|kindly) (?:refund\b|(?:give|send) me (?:a refund|my money back)\b"
-    r"|(?:issue|process|arrange) (?:a |my |the )?(?:full )?refund\b)"
+# A closed grammar: a whole sentence about a refund must have one of these shapes. Anything
+# added to it ("one of the items", "if", "not") makes it a case for a person.
+_ORDER = (
+    r"(?:(?:(?:my|this|the) )?(?:order )?ORD-\d+|(?:my|this|the) (?:order|parcel|package)|order|it)"
+)
+_LATE = (
+    r"(?:(?:is|was|arrived|came) (?:very |so )?late|(?:is|was) delayed"
+    r"|(?:never|has never|has not|hasn't|did not|didn't) (?:arrived?|came|come|been delivered)(?: yet)?)"
+)
+_ASK = (
+    r"(?:(?:please|kindly) (?:refund(?: me)?|(?:give|send) me (?:a refund|my money back)"
+    r"|(?:issue|process|arrange) (?:a |my |the )?(?:full )?refund)"
     r"|i(?: would like| ?'d like| want| need| am requesting| ?'m requesting| request)"
-    r" (?:a (?:full )?refund|my money back|to be refunded)\b"
-    r"|(?P<question>(?:can|could|would) you (?:please )?(?:refund\b|give me (?:a refund|my money back)\b)"
-    r"|(?:can|could|may) i (?:please )?(?:get|have) (?:a (?:full )?refund|my money back)\b)"
-    r")",
+    r" (?:a (?:full )?refund|my money back|to be refunded)"
+    r"|(?P<question>(?:can|could|would) you (?:please )?(?:refund(?: me)?|give me (?:a refund|my money back))"
+    r"|(?:can|could|may) i (?:please )?(?:get|have) (?:a (?:full )?refund|my money back)))"
+)
+_REQUEST = re.compile(
+    rf"(?:(?:hi|hello|hey|also|so)(?: there)?,? )?(?:{_ORDER} {_LATE}(?:,? and|,? so|,) )?"
+    rf"{_ASK}"
+    rf"(?: (?:for )?{_ORDER})?(?: \(?(?:(?:€|EUR) ?[\d.,]*\d|[\d.,]*\d ?(?:€|EUR|euros))\)?)?(?: please)?"
+    rf"(?:(?:,? (?:because|since|as)|,|;) {_ORDER} {_LATE}|,? which {_LATE})?(?: please)?[.!?]*",
     re.IGNORECASE,
 )
-# Conditions, alternatives and partial amounts, anywhere in a sentence about a refund
-_HEDGE = re.compile(
-    r"\b(if|unless|or|whether|otherwise|instead|but|maybe|might|perhaps|consider\w*|thinking|policy"
-    r"|partial\w*|partly|part of|half|some of|shipping|delivery fee|later|already|other|another)\b",
-    re.IGNORECASE,
-)
-_NEGATION = re.compile(r"\b(not|no|never|without|dont)\b|n't\b", re.IGNORECASE)
-# These withdraw or contradict a request wherever they appear
+# A subject line such as "Refund request for ORD-1": no request by itself, but no doubt either
+_LABEL = re.compile(rf"refund(?: request)?(?: (?:for )?{_ORDER})?[.!]*", re.IGNORECASE)
+# These withdraw or narrow a request from anywhere in the email
 _RETRACTION = re.compile(
-    r"\b(never ?mind|disregard|ignore|changed my mind|no longer"
+    r"\b(never ?mind|disregard|ignore|changed my mind|no longer|wait|only|all good|instead|partial\w*"
     r"|(?:do not|don't|dont|not) (?:want |need )?(?:a |to be )?(?:refund\w*|my money back))\b",
     re.IGNORECASE,
 )
-# What follows these explains the request, and may say "not" ("because it never arrived")
-_REASON = re.compile(r",? \b(?:because|since|as|which)\b|[,;] (?=(?:it|the|my order|this)\b)", re.IGNORECASE)
 _QUOTED_FROM = re.compile(r"^(On .*wrote:|-{2,}.*(Original|Forwarded) .*)\s*$", re.IGNORECASE | re.MULTILINE)
 _NUMBER = r"(?<![\d.,])(\d+(?:[.,]\d{1,2})?)"
 _AMOUNT = re.compile(rf"(?:€|\bEUR\b)\s*{_NUMBER}(?![.,]?\d)|{_NUMBER}\s*(?:€|EUR\b|euros?\b)", re.IGNORECASE)
@@ -120,8 +126,9 @@ def execute(order, now):
         attempted.add(order.id)
         try:
             entry = payments.refund(order, amount, reason="late_order")
-            confirmed = entry["order_id"] == order.id and entry["amount_cents"] == amount
-        except Exception:
+            confirmed = (entry["order_id"], entry["amount_cents"], entry["currency"]) == (order.id, amount, CURRENCY)
+        except Exception as error:
+            log.error("payment_call_failed order_id=%s error=%s", order.id, type(error).__name__)
             return None, "execution_unconfirmed"
         return (entry, None) if confirmed else (None, "execution_unconfirmed")
 
@@ -131,7 +138,9 @@ def _asks_explicitly(written):
     if quoted:
         written = written[: quoted.start()]
     own = "\n".join(line for line in written.splitlines() if not line.lstrip().startswith(">"))
-    if _RETRACTION.search(" ".join(own.split())) or re.search(r"[$£]", own):
+    # Money written in a way `evaluate` can't compare with the total
+    unread_money = re.search(r"[$£€]|\b(EUR|euros?)\b", _AMOUNT.sub("", own), re.IGNORECASE)
+    if unread_money or _RETRACTION.search(" ".join(own.split())):
         return False
 
     asked = False
@@ -139,24 +148,18 @@ def _asks_explicitly(written):
         sentence = " ".join(sentence.split())
         if not _MENTION.search(sentence):
             continue
-        if _HEDGE.search(sentence) or re.search(r"\d", _AMOUNT.sub("", ORDER_ID.sub("", sentence))):
+        request = _REQUEST.fullmatch(sentence)
+        if request and (request.group("question") or not sentence.endswith("?")):
+            asked = True
+        elif not _LABEL.fullmatch(sentence):
             return False
-        head = _REASON.split(sentence)[0]
-        request = _REQUEST.search(head)
-        if not request:
-            continue
-        before, clause = head[: request.start()], head[request.start() :]
-        if _NEGATION.search(clause) or re.search(r"\b(do not|don't|dont)\b", before, re.IGNORECASE):
-            return False
-        if sentence.endswith("?") and not request.group("question"):
-            return False
-        asked = True
     return asked
 
 
 def _is_owner(sender, order):
     # ASCII only: lowercasing some other characters turns them into ASCII look-alikes
-    return sender.isascii() and sender.lower() == order.customer_email.lower()
+    owner = order.customer_email
+    return isinstance(owner, str) and sender.isascii() and sender.lower() == owner.lower()
 
 
 def _is_well_formed(order, now):
