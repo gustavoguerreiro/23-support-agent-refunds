@@ -21,8 +21,10 @@ On Windows, run the command above with `py` (or `python`) instead of `python3`.
 
 ## Automatic refunds
 
-`SupportAgent.handle` returns `drafts`, `refunds` (money already sent) and `reviews` (emails a
-person must look at, with a reason code). Rules and limits are in `NOTES.md`.
+`SupportAgent.handle` returns `drafts`, `refunds` (refunds the provider confirmed) and `reviews`
+(emails a person must look at, with a reason code). An `execution_unconfirmed` review means money
+may have moved. Audit events are JSON lines on the `support.audit` logger (stderr by default).
+Not ready for real money: see `NOTES.md` for the prerequisites, rules and limits.
 
 ## What Support asked for
 

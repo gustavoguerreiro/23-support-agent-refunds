@@ -1,142 +1,157 @@
 # Notes: automatic refunds for late orders
 
-**Not ready for real money yet.** Sender authentication and durable duplicate protection
-(see "Before production") are missing and can't be added inside this starter.
+**Not ready for real money.** Two prerequisites are missing and can't be met inside this
+starter:
+
+1. **Authenticated inbound email.** `Email` carries only `id`, `sender`, `subject` and `body`.
+   There is no header, authentication result or signed-in identity, so anyone who forges the
+   `From` address of an order's owner can trigger its refund. Matching the address does **not**
+   prove who sent the message.
+2. **Durable duplicate protection.** Refund state is in memory and is lost on restart.
 
 ## What it does
 
 An email that explicitly asks for a refund of a late order, up to €50, is refunded through
-`payments.refund`, and the draft reply starts with a confirmation. A person still reviews and
-sends every draft. `handle()` returns `drafts`, `refunds` (money sent) and `reviews`
-(`email_id` plus reason code, for a person to act on).
+`payments.refund`, and the draft reply confirms it. A person still sends every draft. `handle()`
+returns `drafts`, `refunds` (confirmed by the provider) and `reviews` (`email_id` plus reason).
 
 ## Design: the model proposes, code authorizes
 
-1. `refunds.evaluate` decides from the email text and order data, before the model is called.
-2. The model gets the `refund` tool only if that decision is an approval.
-3. Its proposal must be exactly one call, for the same order, with no amount or the exact total.
-4. `refunds.execute` re-checks the order under a lock and pays `order.total_cents`. No amount
-   from the model or the email ever reaches the payment call.
-5. Success is reported only if the returned entry matches order, amount and currency.
-
-The prompt is not a safeguard. `SYSTEM` is unchanged apart from a code comment warning that
-mentioning refunds there would make the stand-in request them for every email.
+1. `refunds.evaluate` decides from the email and order data, before the model is called.
+2. Order details enter the prompt only if the sender address matches the order.
+3. The model gets the `refund` tool only if the decision is an approval.
+4. Its proposal must be exactly one call, for that order, with no amount or the approved one.
+5. `refunds.execute` re-checks under a lock and pays the approved amount, or nothing if the
+   order total changed since approval.
+6. Success is reported only if the returned entry matches order, amount (an integer) and currency.
+7. Replies to emails about money are fixed text written by code: a confirmation after a
+   confirmed refund, otherwise a holding reply. Model text is not used for them.
 
 | Choice | Gain | Cost |
 | --- | --- | --- |
-| Closed grammar for intent, not the model's judgment | Injection and loose wording can't authorize | Many genuine requests still wait for a person |
-| Model proposal also required | Two independent signals | A model that stays silent delays a valid refund |
-| One new module, no new dependency | Small and readable | State is in memory only |
+| Every sentence of the email must be recognised | Unforeseen wording fails safe | Many genuine requests wait for a person |
+| No model-written text on refund-related emails | No false or contradictory money claims | A person writes the answer to any other question in them |
+| Model proposal also required | Two independent signals | A silent model delays a valid refund |
+| In-memory state, one lock, no new dependency | Fits the starter | Guarantees stop at the process |
 
-## Business rule assumptions
+## Business rule assumptions (Support should confirm)
 
-All are conservative; Support should confirm them.
+- "Late" is the existing `Order.is_late`: to the instant, no grace period. If `promised_by`
+  really means a calendar day, same-day deliveries are currently treated as late.
+- €50 inclusive, per order, EUR only. Only the whole order total is refunded.
+- Any prior refund, or another amount in the email, goes to a person.
+- The email must name exactly one order number; "it" or "my order" refers to that one.
+- **Intent:** the body must contain a recognised request, and every other sentence must be a
+  greeting, a bare "Thanks"/"Regards", a lateness statement or the order number. The subject
+  must be neutral. Anything else, including signatures, quoted history and non-English text,
+  goes to a person. Messages over 2,000 characters are not parsed.
 
-- "Late" is the existing `Order.is_late`, with no grace period.
-- €50 is inclusive, per order, EUR only. Larger orders are never partly refunded.
-- Only the **whole order total** is refunded. Any prior refund, or another amount named in the
-  email, goes to a person.
-- The sender address must equal `order.customer_email` (case-insensitive, ASCII only).
-- The email must name exactly one order number.
-- Every sentence mentioning a refund must be a recognised request ("Please refund ORD-1",
-  "I'd like a refund for order ORD-1 because it never arrived") or a "Refund request" label.
-  English only. Quoted text can't make a request.
+The cost is high. Of 12 legitimate emails written for this check (not real traffic), 6 were
+handled automatically. A signed name, "Sent from my iPhone", "four days late" or "Thanks for
+your help!" is enough to escalate. Don't widen the rules without real mail to measure against.
 
-## Risks and safeguards (implemented)
+## Review findings and corrections
 
-| Risk | Safeguard |
+Five reviewers (security, business logic, reliability, architecture, test quality) examined the
+first version, which passed its 30 tests. The corrections below have regression tests, except
+the audit event ordering for a hard process kill, which can't be tested here.
+
+| Severity | Found | Correction |
+| --- | --- | --- |
+| Critical | Cancellations, conditions, partial or alternative requests outside the refund sentence were paid in full | Whole message must be recognised; ban lists removed |
+| Critical | A line break before a capital cut off "if" or "don't" | Single line breaks are wrapping |
+| Critical | "it" could mean a different or unnumbered order; the ID could come from quoted text | Same rule; quoted text always escalates |
+| Critical | "ORD-30 € 10" read "30 €" from the order number and paid €30 | Amounts come only from the matched request |
+| High | Forwarded or quoted text, or a subject alone, could request | No quote stripping; the body must ask |
+| High | A long dash line made a regex quadratic (seconds at 20k characters) | Regex removed; size cap |
+| High | Refund logs were invisible without logging setup | Structured `support.audit` events at WARNING |
+| Medium | Another customer's order reached the prompt | Owner check before the prompt |
+| Medium | The false-claim filter was easy to bypass | Fixed text on refund-related emails |
+| Medium | A lock covering only the check passed the tests | Test now delays between check and marker |
+| Medium | A failing lazy inbox lost the record of a refund already sent | Inbox read fully first |
+| Medium | Several guards could be removed with all tests passing | Tests added; malformed data asserts its reason |
+| Low | Amount could change after approval; float reply accepted; one reason for "refunded" and "unknown"; repeated email ID lost a draft | Fixed |
+
+Reported and **not** changed:
+
+- Disabling refunds unless the caller marks the sender as verified. Nothing here can set such a
+  mark; authentication is listed as a prerequisite instead.
+- The global lock is held during the payment call. Acceptable at this size.
+- `execute` re-checks the same order object. A real shop API should be re-read there.
+- The claim filter on other emails can also remove a legitimate draft ("your refund will be
+  processed once we receive the item"). It leaves a review, but the original text is dropped.
+
+## Idempotency, consistency and failures
+
+**Process-local guarantee:** calls through `refunds.execute` attempt at most one payment per
+order ID, across threads and agent instances.
+
+| Situation | Behaviour |
 | --- | --- |
-| Prompt injection, malicious model output | Authorization never reads model output; proposals are only compared |
-| Another customer's order, look-alike address | Owner match, ASCII only |
-| Manipulated order ID or amount | One order per email; amount comes from the order |
-| Ambiguous, negated, conditional or partial requests | Closed grammar plus retraction words (limits below) |
-| Missing or malformed order data | Type, sign, time zone and future-delivery checks |
-| Duplicate emails, repeated requests | `order.refunds`, `payments.ledger` and an `attempted` set |
-| Concurrent attempts | One process-wide lock around check and payment |
-| Payment failure or odd response | `execution_unconfirmed`: no confirmation, no retry |
-| One email crashing the batch | Per-email error handling; earlier refunds stay in the result |
-| Model draft falsely claiming a refund | Pattern check removes it (heuristic) |
-| Customer data in logs | Logs hold IDs, amounts, reason codes and exception types only |
+| Concurrent attempts, different emails, same email again | One payment; the rest escalate |
+| Payment raises or returns something unexpected | `execution_unconfirmed`; no confirmation, no retry |
+| Later attempt after an unconfirmed one | `previous_attempt_unresolved` (or `already_refunded` if recorded) |
+| Interrupt during payment | `refund_attempting` is already logged; no retry in this process |
+| Model or lookup error on one email | `processing_error`, holding reply, batch continues |
+| Process restart, or several processes | **No protection** beyond what the order data and ledger show |
 
-## Idempotency and consistency
+This is **not exactly-once**. That needs a durable record written before paying and a
+provider-side idempotency key. The model is called before payment and the confirmation is built
+by plain code, so a drafting error can't follow a payment in normal operation. If the process
+dies, the returned `Outcome` is lost and only the logs and ledger remain.
 
-Within **one running process**, calls through `refunds.execute` attempt at most one payment
-per order ID. This is **not exactly-once**: nothing survives a restart, other processes don't
-share the lock, and the provider receives no idempotency key.
+For `execution_unconfirmed`, Finance must check the provider before anyone pays by hand.
 
-If a payment call fails, the money may or may not have moved. Finance must check the provider
-before anyone retries by hand.
+## Audit events
 
-## Failure handling and escalation
+One JSON object per line on the `support.audit` logger: `refund_attempting`, `refund_confirmed`,
+`refund_unconfirmed` (ERROR), `refund_escalated`, `processing_failed` (ERROR), and warnings for
+ignored tools or proposals, removed drafts and invalid order data. Fields are identifiers,
+amounts, reason codes and exception types, never addresses or email text.
 
-Every refused refund request adds a review with a reason, for example `intent_not_explicit`,
-`over_limit`, `order_not_late`, `sender_is_not_the_customer`, `already_refunded_or_attempted`
-or `execution_unconfirmed` (logged as an error). Unexpected errors add `processing_error` and
-a holding draft. Emails that don't mention money back are drafted as before.
-
-Behaviour changes for non-refund emails: a model or lookup error no longer aborts the batch,
-and a draft that claims a refund is replaced.
+They are at WARNING so that Python shows them on stderr without configuration. **These are
+logs, not a durable financial audit record**: nothing stores, orders or protects them.
 
 ## Performance
 
-Per email: one order lookup and one model call, as before. The added checks are regular
-expressions over the email and, for eligible orders, a scan of the ledger (linear in its size,
-done at evaluation and again at execution; index it when it is a database). The lock is held
-during the payment call, so refunds run one at a time. No benchmarks were run.
-
-The model and payment stand-ins are local, so there are no timeouts. Real clients need them,
-and a payment timeout must be treated as unconfirmed.
+One order lookup and one model call per email, as before. On refused refund requests the model's
+draft is unused, so that call could be skipped later. Parsing is bounded by the size cap (under
+1 ms on the worst-case inputs tried). The ledger scan is linear in its size. Refunds run one at
+a time. The stand-ins have no timeouts; real clients need them, and a payment timeout must be
+treated as unconfirmed.
 
 ## Verification
-
-Run from this directory (no dependencies, offline):
 
 ```
 python -m unittest
 ```
 
-Results:
-
 - Baseline before any change: 2 tests, OK.
-- Final: 30 tests, OK (the 2 originals, unmodified, and 28 new), on Python 3.11.9 and on `py`
-  (3.15.0). Python 3.10, the README's minimum, was not available to test.
-- `python -m compileall -q .`: no errors. The project has no linter or type checker configured
-  and none was installed.
-- One-off manual mutation check: removing the lock, owner check, limit, duplicate check, intent
-  check, lateness check, proposal match or draft guard each made the suite fail. The first run
-  showed the concurrency test passing without the lock; the test was fixed.
-- A manual probe of tricky phrasings found that the first intent rules would have fully
-  refunded "one of the two items". They were replaced by the closed grammar.
+- Final: 49 tests, OK, on Python 3.11.9 and 3.15.0. The 2 original tests are unmodified.
+  Python 3.10, the README's minimum, was not available.
+- Some first-version tests were changed because behaviour changed on purpose: reply text, reason
+  codes, log format and the `execute` signature. No refusal case was dropped.
+- `python -m compileall -q .` passes. No linter or type checker is configured or installed.
+- One-off mutation check: 18 deliberately broken safeguards each made the suite fail, including
+  a lock covering only the check. This is not exhaustive: an earlier clause-level run by a
+  reviewer on the first version left many mutants alive, and it was not repeated.
+- The reviewers examined the first version. The corrections were not independently re-reviewed.
 
-`test_refunds.py` covers the email-to-refund flow, business limits, intent, duplicates,
-concurrency, untrusted model output, payment failure and log content.
+## Other limitations
 
-## Known limitations
-
-- **`From` is trusted.** A spoofed address passes the owner check. The money returns to the
-  original card, but the refund would still be unrequested.
-- **Duplicate protection is in memory.** After a restart, an order whose data doesn't show the
-  refund could be paid again.
-- **Only refund sentences are parsed strictly.** Other sentences are checked just for a few
-  retraction words. Both of these are currently accepted and refunded in full:
-  "Please refund ORD-1. Just the lamp, the rug is fine." and
-  "Please refund ORD-1. It has arrived now, thanks."
-- "I want a refund for it" is taken to mean the one order number in the email.
 - No per-customer or daily limit, and no switch to turn automatic refunds off.
-- The application configures no logging, so Python drops the INFO lines (successful and
-  refused refunds) by default. The ledger doesn't record which email caused a refund.
-- `reviews` and `refunds` are returned, not stored or routed anywhere.
-- Existing behaviour, not changed: order details go into the model prompt even when the sender
-  doesn't own the order, so a real model could leak them into a draft.
-- A sender in `Name <address>` form is not matched and goes to a person.
+- `reviews` and `refunds` are returned, not stored or routed.
+- The ledger doesn't record which email caused a refund; only the audit log does.
+- A sender written as `Name <address>` is not matched.
+- Audit events include `email_id`; if real IDs embed addresses, hash them.
 
-## Before production (proposed, not implemented)
+## Before production (not implemented)
 
-1. Accept refunds only for mail that passes SPF/DKIM/DMARC, or through a signed-in channel.
-2. Store a refund record with a unique constraint on order ID *before* paying; send a provider
-   idempotency key; reconcile unconfirmed attempts.
-3. Durable audit log linking email, order, decision and ledger entry; durable review queue.
+1. Accept refunds only from authenticated mail (SPF/DKIM/DMARC results supplied by a trusted
+   mail gateway) or a signed-in channel.
+2. A refund record with a unique constraint on order ID, written before paying; a provider
+   idempotency key; reconciliation of unconfirmed attempts.
+3. Durable, access-controlled audit store and review queue.
 4. Per-customer and daily caps, alerting, and a kill switch.
-5. Run in shadow mode on real mail first, to measure missed and wrong intent decisions. Consider
-   a model-based second opinion that can only veto, never approve.
-6. Show order details to the model only for the order's owner.
+5. Shadow mode on real mail to measure wrong and missed decisions. A model could then be added
+   as a second check that can only veto.
