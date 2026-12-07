@@ -14,7 +14,6 @@ from refunds import ORDER_ID
 log = logging.getLogger("support.refunds")
 
 # Don't mention refunds here: the model can't tell these words from the customer's
-
 SYSTEM = """You are the support team's assistant. Draft a short, friendly reply to the
 customer's email below. A person reviews every draft before it's sent.
 """
