@@ -12,11 +12,19 @@ On Windows, run the command above with `py` (or `python`) instead of `python3`.
 | --- | --- |
 | `agent.py` | The agent: builds the prompt for each email and makes the tool calls the model asks for |
 | `model.py` | Stand-in for the model: which tool calls it returns for a prompt |
+| `refunds.py` | Which refunds may happen without a person, and the only call to make one |
 | `orders.py` | Orders, and whether one is late |
 | `payments.py` | The payment provider's refund call |
 | `test_agent.py` | The agent's tests |
+| `test_refunds.py` | Refund rules, security boundaries and the email-to-refund flow |
+| `NOTES.md` | Design, risks, verification and limitations of automatic refunds |
 
-## What Support wants next
+## Automatic refunds
+
+`SupportAgent.handle` returns `drafts`, `refunds` (money already sent) and `reviews` (emails a
+person must look at, with a reason code). Rules and limits are in `NOTES.md`.
+
+## What Support asked for
 
 Customers whose order arrived late (or hasn't arrived past its promised date) keep emailing
 for a refund and waiting a day for an answer. Support wants the agent to refund them on its
