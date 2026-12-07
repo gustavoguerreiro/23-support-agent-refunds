@@ -130,7 +130,8 @@ python -m unittest
 - Final: 49 tests, OK, on Python 3.11.9 and 3.15.0. The 2 original tests are unmodified.
   Python 3.10, the README's minimum, was not available.
 - Some first-version tests were changed because behaviour changed on purpose: reply text, reason
-  codes, log format and the `execute` signature. No refusal case was dropped.
+  codes, log format and the `execute` signature. One input in the multiple-orders test was
+  reworded so that it still reaches that rule; the old wording is now refused earlier, as unclear.
 - `python -m compileall -q .` passes. No linter or type checker is configured or installed.
 - One-off mutation check: 18 deliberately broken safeguards each made the suite fail, including
   a lock covering only the check. This is not exhaustive: an earlier clause-level run by a
