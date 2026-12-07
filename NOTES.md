@@ -13,7 +13,8 @@ starter:
 
 An email that explicitly asks for a refund of a late order, up to €50, is refunded through
 `payments.refund`, and the draft reply confirms it. A person still sends every draft. `handle()`
-returns `drafts`, `refunds` (confirmed by the provider) and `reviews` (`email_id` plus reason).
+returns `drafts`, `refunds` (confirmed by the provider) and `reviews` (`email_id`, reason and,
+where model text was withheld, an unverified `suggestion`).
 
 ## Design: the model proposes, code authorizes
 
@@ -25,14 +26,29 @@ returns `drafts`, `refunds` (confirmed by the provider) and `reviews` (`email_id
    order total changed since approval.
 6. Success is reported only if the returned entry matches order, amount (an integer) and currency.
 7. Replies to emails about money are fixed text written by code: a confirmation after a
-   confirmed refund, otherwise a holding reply. Model text is not used for them.
+   confirmed refund, otherwise a holding reply. Model text never enters those drafts. When the
+refund was not made, it is kept as `Review.suggestion` for the person: written before the
+outcome, unverified, never to be sent as is, and never logged.
 
 | Choice | Gain | Cost |
 | --- | --- | --- |
 | Every sentence of the email must be recognised | Unforeseen wording fails safe | Many genuine requests wait for a person |
-| No model-written text on refund-related emails | No false or contradictory money claims | A person writes the answer to any other question in them |
+| No model-written text in drafts about money | The sendable reply can't make false money claims | A person must move anything useful from the suggestion by hand |
 | Model proposal also required | Two independent signals | A silent model delays a valid refund |
 | In-memory state, one lock, no new dependency | Fits the starter | Guarantees stop at the process |
+
+## Risks considered and implemented safeguards
+
+| Risk | Safeguard |
+| --- | --- |
+| Prompt injection in an email | Authorization never reads model output; the whole message must be recognised |
+| Malformed or unauthorized model actions | Tool offered only after approval; proposal compared exactly; unknown tools ignored; unreadable output escalates |
+| Another customer's order | Owner check before payment and before the prompt |
+| Manipulated order ID or amount | Exactly one order; the approved amount comes from order data |
+| Duplicates, retries, races | Order, ledger and attempt checks under one lock; never retried (process only) |
+| Failed or uncertain payment | No confirmation; `execution_unconfirmed` |
+| Sensitive data in logs | Identifiers, amounts and codes only |
+| **Forged sender address** | **Open: no safeguard possible here** |
 
 ## Business rule assumptions (Support should confirm)
 
@@ -40,15 +56,19 @@ returns `drafts`, `refunds` (confirmed by the provider) and `reviews` (`email_id
   really means a calendar day, same-day deliveries are currently treated as late.
 - €50 inclusive, per order, EUR only. Only the whole order total is refunded.
 - Any prior refund, or another amount in the email, goes to a person.
+- "It never arrived" about an order the data shows as delivered is a dispute
+  (`delivery_disputed`), not an automatic refund.
 - The email must name exactly one order number; "it" or "my order" refers to that one.
 - **Intent:** the body must contain a recognised request, and every other sentence must be a
-  greeting, a bare "Thanks"/"Regards", a lateness statement or the order number. The subject
-  must be neutral. Anything else, including signatures, quoted history and non-English text,
+  greeting, a bare "Thanks"/"Regards", a lateness statement, the order number or an exact
+  device footer ("Sent from my iPhone/iPad", "Get Outlook for iOS/Android"). The subject must
+  be neutral. Anything else, including name signatures, quoted history and non-English text,
   goes to a person. Messages over 2,000 characters are not parsed.
 
-The cost is high. Of 12 legitimate emails written for this check (not real traffic), 6 were
-handled automatically. A signed name, "Sent from my iPhone", "four days late" or "Thanks for
-your help!" is enough to escalate. Don't widen the rules without real mail to measure against.
+The cost is high. Of 12 legitimate emails written for this check (not real traffic), 7 passed
+the intent rule. A signed name, "four days late" or "Thanks for your help!" is enough to
+escalate. Names are deliberately not accepted: a name slot would also accept "Thanks, Cancel".
+Don't widen the rules without real mail to measure against.
 
 ## Review findings and corrections
 
@@ -80,6 +100,30 @@ Reported and **not** changed:
 - `execute` re-checks the same order object. A real shop API should be re-read there.
 - The claim filter on other emails can also remove a legitimate draft ("your refund will be
   processed once we receive the item"). It leaves a review, but the original text is dropped.
+
+## Final validation
+
+Three further independent reviewers checked the corrected code. None could reproduce an earlier
+Critical or High defect. Changes made from their findings:
+
+| Found | Correction |
+| --- | --- |
+| "It never arrived" on a delivered order was paid | `delivery_disputed` |
+| "money back" split by a line break was not detected | Whitespace-tolerant detection |
+| Model draft lost on mixed refund and question emails | Kept as `Review.suggestion` |
+| Device footers blocked valid requests | Exact footer phrases accepted |
+| No risk table; no runnable demonstration | Added above; `demo.py` |
+
+Left as is:
+
+- On emails that don't mention money, the claim filter misses wording such as "We've credited
+  30.00 EUR back to your card" or "Your refund is complete". A person still reviews the draft.
+- If a custom logging filter raised while logging `refund_confirmed`, the payment would be made
+  but missing from `Outcome.refunds` (reply: holding text; review: `processing_error`). The
+  shipped code has no such filter.
+- One review-fix commit bundles several changes; history was not rewritten.
+
+The changes in this last table were checked by tests, not by another reviewer.
 
 ## Idempotency, consistency and failures
 
@@ -114,8 +158,8 @@ logs, not a durable financial audit record**: nothing stores, orders or protects
 
 ## Performance
 
-One order lookup and one model call per email, as before. On refused refund requests the model's
-draft is unused, so that call could be skipped later. Parsing is bounded by the size cap (under
+One order lookup and one model call per email, as before. On refused refund requests that call
+only produces the suggestion. Parsing is bounded by the size cap (under
 1 ms on the worst-case inputs tried). The ledger scan is linear in its size. Refunds run one at
 a time. The stand-ins have no timeouts; real clients need them, and a payment timeout must be
 treated as unconfirmed.
@@ -124,19 +168,25 @@ treated as unconfirmed.
 
 ```
 python -m unittest
+python demo.py
 ```
 
+`demo.py` shows a successful, rejected, duplicate, unauthorized and ambiguous request with
+made-up orders.
+
 - Baseline before any change: 2 tests, OK.
-- Final: 49 tests, OK, on Python 3.11.9 and 3.15.0. The 2 original tests are unmodified.
+- Final: 55 tests, OK, on Python 3.11.9 and 3.15.0. The 2 original tests are unmodified.
   Python 3.10, the README's minimum, was not available.
+- In the final round, the two "never arrived" acceptance cases were moved to an undelivered
+  order, because on a delivered one they are now disputes.
 - Some first-version tests were changed because behaviour changed on purpose: reply text, reason
   codes, log format and the `execute` signature. One input in the multiple-orders test was
   reworded so that it still reaches that rule; the old wording is now refused earlier, as unclear.
 - `python -m compileall -q .` passes. No linter or type checker is configured or installed.
-- One-off mutation check: 18 deliberately broken safeguards each made the suite fail, including
+- One-off mutation check: 21 deliberately broken safeguards each made the suite fail, including
   a lock covering only the check. This is not exhaustive: an earlier clause-level run by a
   reviewer on the first version left many mutants alive, and it was not repeated.
-- The reviewers examined the first version. The corrections were not independently re-reviewed.
+- `demo.py` was run by hand; it has no automated test.
 
 ## Other limitations
 

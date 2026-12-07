@@ -15,6 +15,7 @@ On Windows, run the command above with `py` (or `python`) instead of `python3`.
 | `refunds.py` | Which refunds may happen without a person, and the only call to make one |
 | `orders.py` | Orders, and whether one is late |
 | `payments.py` | The payment provider's refund call |
+| `demo.py` | Offline demonstration of the refund cases |
 | `test_agent.py` | The agent's tests |
 | `test_refunds.py` | Refund rules, security boundaries and the email-to-refund flow |
 | `NOTES.md` | Design, risks, verification and limitations of automatic refunds |
@@ -22,7 +23,8 @@ On Windows, run the command above with `py` (or `python`) instead of `python3`.
 ## Automatic refunds
 
 `SupportAgent.handle` returns `drafts`, `refunds` (refunds the provider confirmed) and `reviews`
-(emails a person must look at, with a reason code). An `execution_unconfirmed` review means money
+(emails a person must look at, with a reason code).
+Try it offline with `python demo.py`. An `execution_unconfirmed` review means money
 may have moved. Audit events are JSON lines on the `support.audit` logger (stderr by default).
 Not ready for real money: see `NOTES.md` for the prerequisites, rules and limits.
 
