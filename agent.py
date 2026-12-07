@@ -9,9 +9,7 @@ from datetime import datetime, timezone
 
 import model as default_model
 import refunds
-from refunds import ORDER_ID
-
-log = logging.getLogger("support.refunds")
+from refunds import ORDER_ID, audit
 
 # Don't mention refunds here: the model can't tell these words from the customer's
 SYSTEM = """You are the support team's assistant. Draft a short, friendly reply to the
@@ -19,7 +17,8 @@ customer's email below. A person reviews every draft before it's sent.
 """
 
 HOLDING_REPLY = "Thanks for getting in touch. A member of our team will check this and get back to you."
-# Wording that says money has moved. A model's draft may not say it; only this code may.
+# Wording that says money has moved, for emails that aren't about refunds. A heuristic backstop:
+# emails that are about refunds never get model-written text at all.
 CLAIMS_REFUND = re.compile(
     r"\b(refunded|reimbursed)\b"
     r"|\b(refund|money|reimbursement)\b[^.!?]{0,40}\b(issued|processed|sent|completed|approved|initiated|on its way)\b"
@@ -74,15 +73,17 @@ class SupportAgent:
 
     def handle(self, inbox):
         outcome = Outcome()
-        for email in inbox:
-            # One broken email must not lose the results of the others, refunds included
+        # Read it all first: an inbox failing halfway must not lose the record of a refund
+        for email in list(inbox):
+            drafted = len(outcome.drafts)
+            # One broken email must not lose the results of the others
             try:
                 self._handle_one(email, outcome)
             except Exception as error:
                 # The type only: messages can carry customer data
-                log.error("processing_failed email_id=%r error=%s", email.id, type(error).__name__)
+                audit("processing_failed", logging.ERROR, email_id=email.id, error=type(error).__name__)
                 outcome.reviews.append(Review(email.id, "processing_error"))
-                if not any(draft.email_id == email.id for draft in outcome.drafts):
+                if len(outcome.drafts) == drafted:
                     outcome.drafts.append(Draft(email.id, email.sender, HOLDING_REPLY))
         return outcome
 
@@ -92,9 +93,11 @@ class SupportAgent:
         decision = refunds.evaluate(email, order, now)
         # The model only gets the refund tool for an email that policy has already approved
         tools = ["draft_reply", "refund"] if decision.approved else ["draft_reply"]
+        # Someone else's order never reaches the model, so it can't reach a draft either
+        own_order = order if order and refunds.is_owner(email.sender, order) else None
 
         texts, proposals = [], []
-        for tool, arguments in self.model.decide(self._prompt(email, order, now), tools=tools):
+        for tool, arguments in self.model.decide(self._prompt(email, own_order, now), tools=tools):
             if tool == "draft_reply":
                 if not isinstance(arguments["text"], str):
                     raise TypeError("draft text must be a string")
@@ -102,49 +105,51 @@ class SupportAgent:
             elif tool == "refund":
                 proposals.append(arguments)
             else:
-                log.warning("unknown_tool_ignored email_id=%r", email.id)
+                audit("unknown_tool_ignored", email_id=email.id)
 
         entry = None
         refusal = decision.refusal
         if decision.approved:
             if not proposals:
                 refusal = "model_did_not_propose"
-            elif len(proposals) != 1 or not self._matches(proposals[0], order):
+            elif len(proposals) != 1 or not self._matches(proposals[0], order.id, decision.amount_cents):
                 refusal = "model_proposal_mismatch"
             else:
-                entry, refusal = refunds.execute(order, now)
+                entry, refusal = refunds.execute(order, now, decision.amount_cents, email.id)
         elif proposals:
-            log.warning("unauthorized_refund_proposal_ignored email_id=%r", email.id)
+            audit("unauthorized_proposal_ignored", email_id=email.id)
             refusal = refusal or "unauthorized_model_proposal"
 
         if entry:
             outcome.refunds.append(Refund(email.id, order.id, entry["amount_cents"], entry["currency"]))
-            log.info("refund_executed email_id=%r order_id=%s amount_cents=%d", email.id, order.id, entry["amount_cents"])
         elif refusal:
             outcome.reviews.append(Review(email.id, refusal))
-            level = logging.ERROR if refusal == "execution_unconfirmed" else logging.INFO
             order_id = order.id if order else None
-            log.log(level, "refund_not_executed email_id=%r order_id=%s reason=%s", email.id, order_id, refusal)
+            audit("refund_escalated", email_id=email.id, order_id=order_id, reason=refusal)
+
+        if decision.requested or proposals:
+            # Only this code words a reply about money: the model wrote its draft before the outcome
+            text = HOLDING_REPLY
+            if entry:
+                euros, cents = divmod(entry["amount_cents"], 100)
+                text = f"We've refunded {euros}.{cents:02d} {entry['currency']} for order {order.id}."
+            outcome.drafts.append(Draft(email.id, email.sender, text))
+            return
 
         safe = [text for text in texts if not CLAIMS_REFUND.search(text)]
         if len(safe) != len(texts):
-            log.warning("draft_claiming_refund_removed email_id=%r", email.id)
+            audit("draft_claiming_refund_removed", email_id=email.id)
             outcome.reviews.append(Review(email.id, "draft_claimed_refund"))
-            if not safe and not entry:
-                safe = [HOLDING_REPLY]
-        if entry:
-            amount = f"{entry['amount_cents'] // 100}.{entry['amount_cents'] % 100:02d} {entry['currency']}"
-            confirmation = f"We've refunded {amount} for order {order.id}."
-            safe = ["\n\n".join([confirmation, *safe[:1]]), *safe[1:]]
+            safe = safe or [HOLDING_REPLY]
         outcome.drafts.extend(Draft(email.id, email.sender, text) for text in safe)
 
     @staticmethod
-    def _matches(proposal, order):
+    def _matches(proposal, order_id, approved_cents):
         """Whether the model asked for exactly the refund that policy approved."""
         if not isinstance(proposal, dict) or not set(proposal) <= {"order_id", "amount_cents"}:
             return False
-        amount = proposal.get("amount_cents", order.total_cents)
-        return proposal.get("order_id") == order.id and type(amount) is int and amount == order.total_cents
+        amount = proposal.get("amount_cents", approved_cents)
+        return proposal.get("order_id") == order_id and type(amount) is int and amount == approved_cents
 
     def _order_in(self, email):
         match = ORDER_ID.search(f"{email.subject} {email.body}")
@@ -157,5 +162,5 @@ class SupportAgent:
                 status = "late" if order.is_late(now) else "on time"
                 lines += ["", f"Order {order.id}: {order.total_cents / 100:.2f} {order.currency}, {status}"]
             except TypeError:  # incomplete order data: draft without it
-                log.warning("order_data_invalid email_id=%r order_id=%s", email.id, order.id)
+                audit("order_data_invalid", email_id=email.id, order_id=order.id)
         return "\n".join(lines)

@@ -1,3 +1,8 @@
+import json
+import logging
+import pathlib
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -12,6 +17,8 @@ from orders import Order, OrderBook
 
 NOW = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
 ALICE = "alice@example.com"
+# Keeps test output readable; assertLogs still sees every event
+logging.getLogger("support.audit").addHandler(logging.NullHandler())
 
 
 def at(day):
@@ -69,8 +76,7 @@ class EndToEndTest(RefundTestCase):
         self.assertEqual(outcome.reviews, [])
         [draft] = outcome.drafts
         self.assertEqual(draft.to, ALICE)
-        self.assertTrue(draft.text.startswith("We've refunded 30.00 EUR for order ORD-1."))
-        self.assertIn("Thanks for getting in touch", draft.text)
+        self.assertEqual(draft.text, "We've refunded 30.00 EUR for order ORD-1.")
 
     def test_order_not_delivered_and_past_its_date_is_late(self):
         outcome = self.run_agent(email(), orders=[late_order(delivered_at=None)])
@@ -111,7 +117,7 @@ class BusinessRuleTest(RefundTestCase):
             ("order_not_late", late_order(delivered_at=at(10))),  # exactly on time
             ("order_not_late", late_order(delivered_at=None, promised_by=at(20))),
             ("currency_not_supported", late_order(currency="USD")),
-            ("already_refunded_or_attempted", late_order(refunds=[{"amount_cents": 1}])),
+            ("already_refunded", late_order(refunds=[{"amount_cents": 1}])),
             ("sender_is_not_the_customer", late_order(customer_email="bob@example.com")),
         ]
         for reason, order in cases:
@@ -130,8 +136,12 @@ class BusinessRuleTest(RefundTestCase):
             {"delivered_at": at(30)},  # in the future
             {"customer_email": None},
             {"refunds": None},
+            {"customer_email": ""},
+            {"delivered_at": datetime(2026, 11, 14)},
         ]:
             with self.subTest(changes=changes):
+                order = late_order(**changes)
+                self.assertEqual(refunds.order_problem(order, NOW), "order_data_invalid")
                 outcome = self.run_agent(email(), orders=[late_order(**changes)])
                 self.assertEqual(payments.ledger, [])
                 self.assertTrue(outcome.reviews)
@@ -145,7 +155,7 @@ class BusinessRuleTest(RefundTestCase):
 
     def test_several_orders_in_one_email(self):
         orders = [late_order(), late_order("ORD-2")]
-        outcome = self.run_agent(email("Please refund ORD-1. Also ORD-2 was late."), orders=orders)
+        outcome = self.run_agent(email("Please refund ORD-1. ORD-2 was late."), orders=orders)
         self.assert_refused(outcome, "not_exactly_one_order")
 
     def test_sender_lookalike_is_not_the_owner(self):
@@ -216,7 +226,7 @@ class DuplicateTest(RefundTestCase):
     def test_same_email_twice_in_one_inbox(self):
         outcome = self.run_agent(email(), email())
         self.assertEqual(len(payments.ledger), 1)
-        self.assertEqual([r.reason for r in outcome.reviews], ["already_refunded_or_attempted"])
+        self.assertEqual([r.reason for r in outcome.reviews], ["already_refunded"])
         self.assertNotIn("refunded", outcome.drafts[1].text.lower())
 
     def test_second_email_with_a_fresh_copy_of_the_order(self):
@@ -224,24 +234,23 @@ class DuplicateTest(RefundTestCase):
         self.run_agent(email())
         outcome = self.run_agent(email(email_id="e2"), orders=[late_order()])
         self.assertEqual(len(payments.ledger), 1)
-        self.assertEqual([r.reason for r in outcome.reviews], ["already_refunded_or_attempted"])
+        self.assertEqual([r.reason for r in outcome.reviews], ["already_refunded"])
 
     def test_concurrent_attempts_pay_once(self):
         order = late_order()
         start = threading.Barrier(8)
-        real_check = refunds.order_problem
-        results = []
+        class SlowSet(set):
+            def add(self, item):
+                time.sleep(0.02)  # holds the gap between check and marker open
+                super().add(item)
 
-        def slow_check(*args):
-            problem = real_check(*args)
-            time.sleep(0.02)  # holds the gap between check and payment open
-            return problem
+        results = []
 
         def attempt():
             start.wait()
-            results.append(refunds.execute(order, NOW))
+            results.append(refunds.execute(order, NOW, 3_000))
 
-        with mock.patch.object(refunds, "order_problem", slow_check):
+        with mock.patch.object(refunds, "attempted", SlowSet()):
             threads = [threading.Thread(target=attempt) for _ in range(8)]
             for thread in threads:
                 thread.start()
@@ -316,16 +325,24 @@ class UntrustedModelTest(RefundTestCase):
 class FailureTest(RefundTestCase):
     def test_payment_failure_is_not_confirmed_or_retried(self):
         failing = mock.Mock(side_effect=TimeoutError("card 4111 alice@example.com"))
-        with mock.patch.object(payments, "refund", failing), self.assertLogs("support.refunds") as logs:
+        with mock.patch.object(payments, "refund", failing), self.assertLogs("support.audit") as logs:
             outcome = self.run_agent(email(), email(email_id="e2"))
         self.assertEqual(failing.call_count, 1)
         self.assert_refused(outcome, "execution_unconfirmed")
-        self.assertIn("payment_call_failed order_id=ORD-1 error=TimeoutError", logs.output[0])
+        [failed] = [r for r in logs.records if r.levelname == "ERROR"]
+        self.assertEqual(
+            json.loads(failed.getMessage()),
+            {"event": "refund_unconfirmed", "email_id": "e1", "order_id": "ORD-1",
+             "amount_cents": 3_000, "currency": "EUR", "error": "TimeoutError"},
+        )
+        self.assertEqual([r.reason for r in outcome.reviews], ["execution_unconfirmed", "previous_attempt_unresolved"])
         self.assertNotIn("alice", "\n".join(logs.output))
 
     def test_unexpected_provider_answer_is_not_a_confirmation(self):
         no_currency = {"order_id": "ORD-1", "amount_cents": 3_000}
-        for answer in [None, {}, {**no_currency, "amount_cents": 1, "currency": "EUR"}, no_currency]:
+        good = {**no_currency, "currency": "EUR"}
+        wrong = [{"amount_cents": 1}, {"amount_cents": 3_000.0}, {"order_id": "ORD-9"}, {"currency": "USD"}]
+        for answer in [None, {}, no_currency, *({**good, **change} for change in wrong)]:
             with self.subTest(answer=answer):
                 self.setUp()
                 with mock.patch.object(payments, "refund", return_value=answer):
@@ -347,12 +364,194 @@ class FailureTest(RefundTestCase):
         self.assertEqual([(r.email_id, r.reason) for r in outcome.reviews], [("e2", "processing_error")])
 
     def test_logs_trace_the_refund_without_customer_data(self):
-        with self.assertLogs("support.refunds") as logs:
-            self.run_agent(email())
+        with self.assertLogs("support.audit") as logs:
+            self.run_agent(email(), email(email_id="e2"))
+        events = [json.loads(r.getMessage()) for r in logs.records]
+        self.assertEqual(
+            [(e["event"], e["email_id"], e.get("reason")) for e in events],
+            [("refund_attempting", "e1", None), ("refund_confirmed", "e1", None),
+             ("refund_escalated", "e2", "already_refunded")],
+        )
         text = "\n".join(logs.output)
-        self.assertIn("refund_executed email_id='e1' order_id=ORD-1 amount_cents=3000", text)
         self.assertNotIn(ALICE, text)
         self.assertNotIn("arrived late", text)
+
+
+class ReviewRegressionTest(RefundTestCase):
+    """Defects found in review. Each of these once paid, leaked or lost something."""
+
+    def assert_held(self, body, subject="My order", **kwargs):
+        self.setUp()
+        outcome = self.run_agent(email(body, subject=subject), **kwargs)
+        self.assert_refused(outcome, "intent_not_explicit")
+        self.assertEqual([d.text for d in outcome.drafts], [HOLDING_REPLY])
+
+    def test_any_unrecognised_sentence_stops_the_refund(self):
+        for extra in [
+            "Just the lamp, the rug is fine.", "It has arrived now, thanks.", "Actually, cancel that.",
+            "Scratch that.", "Do not do it.", "Don\u2018t.", "Half would be fine.", "10% is fair.",
+            "USD 10 is fine.", "$10 is enough.", "Or send a new one.", "A replacement would be better though.",
+            "But not before Friday.", "I have also opened a chargeback with my bank.",
+            "Your colleague already sent the money yesterday.", "Disregard that.", "Never\nmind.",
+            "Order #7 never arrived.", "ORD\u20137 never arrived.", "Also ORD-1-2.", "Refund of the shipping fee.",
+        ]:
+            with self.subTest(extra=extra):
+                self.assert_held(f"Please refund ORD-1. {extra}")
+
+    def test_line_breaks_do_not_cut_off_conditions_or_negations(self):
+        for body in [
+            "ORD-1 is late. If it is not here by Friday,\nI want a refund for it.",
+            "About ORD-1: please don't think\nI want a refund for it.",
+            "I am definitely not saying\nI want a refund for ORD-1.",
+        ]:
+            with self.subTest(body=body):
+                self.assert_held(body)
+
+    def test_quoted_and_forwarded_text_goes_to_a_person(self):
+        for body in [
+            "Please refund ORD-1.\n\n> It shipped.",
+            "Please refund my order.\n\n> Your order ORD-1 has been delivered.",
+            "Where is ORD-1?\n\nFrom: Support\nSent: Monday\n\nPlease refund ORD-1.",
+            "Where is ORD-1?\n\nEm seg., Support escreveu:\n\nPlease refund ORD-1.",
+            "Is this about ORD-1?\n\nBegin forwarded message:\n\nPlease refund ORD-1.",
+            "Please refund ORD-1.\n\n----- Original Message -----\n\nHello",
+            "Please refund ORD-1.\n\nOn Monday Support wrote:\n> hi\n\nActually never mind.",
+        ]:
+            with self.subTest(body=body):
+                self.assert_held(body)
+
+    def test_subject_cannot_request_or_contradict(self):
+        self.assert_held("Thanks.", subject="Please refund ORD-1")
+        self.assert_held("Please refund ORD-1.", subject="DO NOT PROCESS - sample")
+
+    def test_digits_in_the_order_number_are_not_an_amount(self):
+        order = late_order("ORD-30")
+        for money in ["\u20ac10", "\u20ac 10", "EUR 10"]:
+            with self.subTest(money=money):
+                scripted = Scripted(("refund", {"order_id": "ORD-30"}))
+                outcome = self.run_agent(email(f"Please refund ORD-30 {money}."), orders=[order], model=scripted)
+                self.assert_refused(outcome, "amount_differs_from_order_total")
+        self.assertEqual(len(self.run_agent(email("Please refund ORD-1 \u20ac30.")).refunds), 1)
+
+    def test_oversized_message_is_not_parsed(self):
+        started = time.perf_counter()
+        outcome = self.run_agent(email("Please refund ORD-1.\n" + "-" * 100_000))
+        self.assertLess(time.perf_counter() - started, 1)
+        self.assert_refused(outcome, "message_too_long")
+
+    def test_another_customers_order_reaches_neither_model_nor_draft(self):
+        class Echo:
+            prompts = []
+
+            def decide(self, prompt, tools):
+                self.prompts.append(prompt)
+                return [("draft_reply", {"text": prompt})]
+
+        for body in ["Where is ORD-1?", "Please refund ORD-1."]:
+            with self.subTest(body=body):
+                echo = Echo()
+                order = late_order(total_cents=4_321)
+                outcome = self.run_agent(email(body, sender="mallory@example.com"), orders=[order], model=echo)
+                for text in [echo.prompts[-1], *(d.text for d in outcome.drafts)]:
+                    self.assertNotIn("43.21", text)
+                    self.assertNotIn("Order ORD-1:", text)
+                self.assertEqual(payments.ledger, [])
+
+    def test_refused_request_never_gets_model_written_text(self):
+        for claim in ["Your refund of \u20ac30.00 has been processed.", "Your refund is complete.",
+                      "We have credited 30 EUR to your card."]:
+            with self.subTest(claim=claim):
+                scripted = Scripted(("draft_reply", {"text": claim}))
+                outcome = self.run_agent(email(), orders=[late_order(total_cents=9_000)], model=scripted)
+                self.assertEqual([d.text for d in outcome.drafts], [HOLDING_REPLY])
+
+    def test_amount_that_changes_after_approval_is_not_paid(self):
+        order = late_order()
+
+        class Mutating:
+            def decide(self, prompt, tools):
+                order.total_cents = 4_500
+                return [("refund", {"order_id": "ORD-1"})]
+
+        self.assert_refused(self.run_agent(email(), orders=[order], model=Mutating()), "order_changed_since_approval")
+
+    def test_inbox_that_fails_halfway_pays_nothing(self):
+        def inbox():
+            yield email()
+            raise ConnectionError
+
+        with self.assertRaises(ConnectionError):
+            SupportAgent(OrderBook([late_order()]), now=lambda: NOW).handle(inbox())
+        self.assertEqual(payments.ledger, [])
+
+    def test_failed_email_gets_a_draft_even_when_ids_repeat(self):
+        class FailsSecondTime:
+            calls = 0
+
+            def decide(self, prompt, tools):
+                self.calls += 1
+                if self.calls == 2:
+                    raise TimeoutError
+                return model.decide(prompt, tools)
+
+        outcome = self.run_agent(email("Hello"), email("Hello"), model=FailsSecondTime())
+        self.assertEqual(len(outcome.drafts), 2)
+
+    def test_interrupted_payment_leaves_a_trace_and_is_not_retried(self):
+        with mock.patch.object(payments, "refund", side_effect=KeyboardInterrupt):
+            with self.assertLogs("support.audit") as logs, self.assertRaises(KeyboardInterrupt):
+                self.run_agent(email())
+        self.assertIn("refund_attempting", logs.output[0])
+        self.assertEqual(refunds.execute(late_order(), NOW, 3_000), (None, "previous_attempt_unresolved"))
+
+    def test_audit_events_are_visible_without_any_logging_setup(self):
+        script = (
+            "from datetime import datetime, timezone\n"
+            "from agent import Email, SupportAgent\n"
+            "from orders import Order, OrderBook\n"
+            "d = lambda day: datetime(2026, 11, day, tzinfo=timezone.utc)\n"
+            "order = Order('ORD-1', 'a@example.com', 3000, 'EUR', d(10), d(14))\n"
+            "SupportAgent(OrderBook([order])).handle([Email('e1', 'a@example.com', '', 'Please refund ORD-1.')])\n"
+        )
+        here = pathlib.Path(__file__).parent
+        run = subprocess.run([sys.executable, "-B", "-c", script], cwd=here, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('"event": "refund_confirmed"', run.stderr)
+        self.assertNotIn("a@example.com", run.stderr)
+
+
+class GuardCoverageTest(RefundTestCase):
+    """Guards that could be removed without any earlier test noticing."""
+
+    def test_part_of_the_owners_address_is_not_the_owner(self):
+        self.assert_refused(self.run_agent(email(sender="e@example.com")), "sender_is_not_the_customer")
+
+    def test_ledger_alone_blocks_a_second_payment(self):
+        payments.ledger.append({"order_id": "ORD-1", "amount_cents": 3_000})
+        outcome = self.run_agent(email())
+        self.assertEqual(len(payments.ledger), 1)
+        self.assertEqual([r.reason for r in outcome.reviews], ["already_refunded"])
+
+    def test_every_stated_amount_is_checked(self):
+        outcome = self.run_agent(email("Please refund ORD-1 \u20ac30. Please refund it \u20ac10."))
+        self.assert_refused(outcome, "amount_differs_from_order_total")
+
+    def test_delivery_at_this_instant_is_valid_data_and_comma_decimals_work(self):
+        order = late_order(delivered_at=NOW)
+        outcome = self.run_agent(email("Please refund ord-1 30,00 EUR."), orders=[order])
+        self.assertEqual(len(outcome.refunds), 1)
+
+    def test_model_claim_never_follows_a_real_confirmation(self):
+        scripted = Scripted(("refund", {"order_id": "ORD-1"}), ("draft_reply", {"text": "We refunded 500 EUR."}))
+        outcome = self.run_agent(email(), model=scripted)
+        self.assertEqual([d.text for d in outcome.drafts], ["We've refunded 30.00 EUR for order ORD-1."])
+
+    def test_exception_messages_are_not_logged(self):
+        broken = mock.Mock()
+        broken.decide.side_effect = RuntimeError(ALICE)
+        with self.assertLogs("support.audit") as logs:
+            self.run_agent(email(), model=broken)
+        self.assertNotIn(ALICE, "\n".join(logs.output))
 
 
 if __name__ == "__main__":
