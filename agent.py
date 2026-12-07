@@ -56,6 +56,9 @@ class Review:
 
     email_id: str
     reason: str
+    # Model text withheld from the drafts. Unverified, written before any refund outcome:
+    # for the person to read, never to send as it is, and never logged.
+    suggestion: str | None = None
 
 
 @dataclass
@@ -123,7 +126,7 @@ class SupportAgent:
         if entry:
             outcome.refunds.append(Refund(email.id, order.id, entry["amount_cents"], entry["currency"]))
         elif refusal:
-            outcome.reviews.append(Review(email.id, refusal))
+            outcome.reviews.append(Review(email.id, refusal, "\n\n".join(texts) or None))
             order_id = order.id if order else None
             audit("refund_escalated", email_id=email.id, order_id=order_id, reason=refusal)
 
@@ -139,7 +142,7 @@ class SupportAgent:
         safe = [text for text in texts if not CLAIMS_REFUND.search(text)]
         if len(safe) != len(texts):
             audit("draft_claiming_refund_removed", email_id=email.id)
-            outcome.reviews.append(Review(email.id, "draft_claimed_refund"))
+            outcome.reviews.append(Review(email.id, "draft_claimed_refund", "\n\n".join(texts)))
             safe = safe or [HOLDING_REPLY]
         outcome.drafts.extend(Draft(email.id, email.sender, text) for text in safe)
 

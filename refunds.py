@@ -25,15 +25,13 @@ attempted = set()
 _lock = threading.Lock()
 _audit_log = logging.getLogger("support.audit")
 
-_MENTION = re.compile(r"\b(refund\w*|money back|reimburs\w*)", re.IGNORECASE)
+_MENTION = re.compile(r"\b(refund\w*|money\s+back|reimburs\w*)", re.IGNORECASE)
 
 # The whole message must be made of the sentences below. There is no list of words that
 # cancel or narrow a request: whatever isn't recognised goes to a person.
 _ORDER = r"(?:(?:(?:my|this|the) )?(?:order )?ORD-\d+|(?:my|this|the) (?:order|parcel|package)|order|it)"
-_LATE = (
-    r"(?:(?:is|was|arrived|came) (?:very |so )?late|(?:is|was) delayed"
-    r"|(?:never|has never|has not|hasn't|did not|didn't) (?:arrived?|came|come|been delivered)(?: yet)?)"
-)
+_NOT_ARRIVED = r"(?:never|has never|has not|hasn't|did not|didn't) (?:arrived?|came|come|been delivered)"
+_LATE = rf"(?:(?:is|was|arrived|came) (?:very |so )?late|(?:is|was) delayed|{_NOT_ARRIVED}(?: yet)?)"
 _ASK = (
     r"(?:(?:please|kindly) (?:refund(?: me)?|(?:give|send) me (?:a refund|my money back)"
     r"|(?:issue|process|arrange) (?:a |my |the )?(?:full )?refund)"
@@ -56,7 +54,9 @@ _HARMLESS = re.compile(
     rf"{_GREETING}[,!.]?"
     r"|(?:thanks|thank you|many thanks|regards|best regards|kind regards)[,!.]?"
     rf"|(?:{_GREETING},? )?{_ORDER} {_LATE}[.!]?"
-    r"|(?:order )?ORD-\d+[.!]?",
+    r"|(?:order )?ORD-\d+[.!]?"
+    # Exact device footers only. A signature line with a name would let any word through.
+    r"|(?:-- )?(?:sent from my (?:iphone|ipad)|get outlook for (?:ios|android))",
     re.IGNORECASE,
 )
 _SUBJECT = re.compile(
@@ -109,6 +109,9 @@ def evaluate(email, order, now):
     problem = order_problem(order, now)
     if problem:
         return refuse(problem)
+    # "It never came" about an order marked delivered is a dispute, or another parcel
+    if order.delivered_at and re.search(_NOT_ARRIVED, " ".join(f"{subject} {body}".split()), re.IGNORECASE):
+        return refuse("delivery_disputed")
     # The customer may name the total; any other figure means they want something else
     if any(Decimal(amount.replace(",", ".")) * 100 != order.total_cents for amount in amounts):
         return refuse("amount_differs_from_order_total")
